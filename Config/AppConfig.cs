@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 namespace BetterGIAutoStart
 {
@@ -68,8 +68,10 @@ namespace BetterGIAutoStart
         public string[] KwDanger { get; set; } = { "不同意", "取消", "拒绝", "跳过", "退出", "注销", "删除", "充值", "关闭" };
         public string[] KwAgree { get; set; } = { "同意并继续", "同意", "接受" };
         public string[] KwEntry { get; set; } = { "点击进入", "点击屏幕", "点击开始" };
-        public string[] KwBusy { get; set; } = { "正在更新", "更新中", "下载中", "正在下载", "安装中", "正在安装", "解压中", "校验中", "准备中", "剩余时间", "已暂停" };
-        public string[] KwPause { get; set; } = { "暂停更新", "暂停下载", "暂停" };
+        public string[] KwBusy { get; set; } = { "正在更新", "更新中", "下载中", "正在下载", "安装中", "正在安装", "解压中", "校验中", "准备中", "剩余时间", "已暂停", "已暫停" };
+        public string[] KwPause { get; set; } = { "暂停更新", "暂停下载", "暂停", "暫停更新", "暫停下載", "暫停" };
+        /// <summary>暂停状态下「点它就能继续下载」的按钮/状态文字（「已暂停」按钮带播放图标，点它即恢复）。不会因为含「暂停」而被当成暂停控制。</summary>
+        public string[] KwResume { get; set; } = { "恢复下载", "恢复更新", "继续下载", "继续更新", "已暂停", "已暫停" };
         /// <summary>出现这些说明启动器不在原神页面（别的游戏/正在修复），不能乱点</summary>
         public string[] KwOtherGame { get; set; } = { "校验并修复", "正在为您校验并下载", "星穹铁道", "星穹", "星神", "阿哈", "走近星穹", "货币战争", "崩坏" };
         public string[] KwError { get; set; } = { "更新失败", "下载失败", "安装失败", "校验失败", "网络异常", "无法连接", "磁盘空间不足", "启动失败", "发生错误" };

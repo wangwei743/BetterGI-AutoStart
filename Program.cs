@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -58,6 +58,8 @@ namespace BetterGIAutoStart
         public LauncherKind Kind = LauncherKind.Timeout;
         public OcrLine Line;
         public string Note = "";
+        /// <summary>本次更新由 WaitLauncherState 内部完成（例如先点了「恢复下载」再等完）</summary>
+        public bool Updated;
     }
 
 
@@ -239,6 +241,107 @@ namespace BetterGIAutoStart
 
         #endregion
 
+        #region 单实例
+
+        private static Mutex _runMutex;
+        private static bool _ownsRunLock;
+        private static string _runLockFile = "";
+
+        /// <summary>
+        /// 同一会话只允许一个自动化实例。
+        /// 每天有 16:30 / 16:45 / 17:00 三个触发点；程序会提权重启（原进程先退出），
+        /// 任务计划程序因此以为上一次已经结束，MultipleInstances=IgnoreNew 拦不住后面的触发。
+        /// 12-16 实测同时跑着三个实例：一个在下载，另一个把「下载中」当成更新按钮点了一下 → 启动器变成「已暂停」。
+        /// 抢不到锁的实例只写日志就退出：不碰启动器、不写标记、不安排关机。
+        /// 必须在提权之后调用（提权前的原始进程马上退出，不能占着锁）。
+        /// </summary>
+        private static bool TryAcquireRunLock()
+        {
+            try
+            {
+                bool createdNew;
+                _runMutex = new Mutex(true, @"Local\BetterGIAutoStart_RunLock_v1", out createdNew);
+                if (!createdNew)
+                {
+                    bool got = false;
+                    try { got = _runMutex.WaitOne(0); }
+                    catch (AbandonedMutexException) { got = true; }
+                    if (!got)
+                    {
+                        Log("已有另一个自动化实例在运行，本次触发直接退出（不操作启动器、不安排关机）");
+                        Log("正在运行的实例: " + ReadRunLockInfo());
+                        return false;
+                    }
+                }
+                _ownsRunLock = true;
+                WriteRunLockInfo();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log("单实例锁不可用（继续运行）: " + ex.Message);
+                return true;
+            }
+        }
+
+        private static void WriteRunLockInfo()
+        {
+            try
+            {
+                _runLockFile = Path.Combine(LogDir, "run.lock");
+                var sb = new StringBuilder();
+                sb.AppendLine("pid=" + Process.GetCurrentProcess().Id);
+                sb.AppendLine("started=" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("args=" + string.Join(" ", Environment.GetCommandLineArgs().Skip(1)));
+                File.WriteAllText(_runLockFile, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private static string ReadRunLockInfo()
+        {
+            try
+            {
+                string f = Path.Combine(LogDir, "run.lock");
+                if (!File.Exists(f)) return "（没有 run.lock 信息）";
+                string s = string.Join("  ", File.ReadAllLines(f, Encoding.UTF8));
+                // 顺手确认那个 pid 还活着，避免读到上次异常退出留下的旧信息
+                var m = System.Text.RegularExpressions.Regex.Match(s, @"pid=(\d+)");
+                if (m.Success)
+                {
+                    int pid;
+                    if (int.TryParse(m.Groups[1].Value, out pid))
+                    {
+                        try
+                        {
+                            Process.GetProcessById(pid);
+                            s += "  （进程仍存活）";
+                        }
+                        catch { s += "  （进程已不存在，锁文件可能是旧的）"; }
+                    }
+                }
+                return s;
+            }
+            catch (Exception ex) { return "（读取失败: " + ex.Message + "）"; }
+        }
+
+        private static void ReleaseRunLock()
+        {
+            try
+            {
+                if (_ownsRunLock)
+                {
+                    // 退出路径可能不在持有线程上，ReleaseMutex 会失败；进程退出时系统也会释放，不影响正确性
+                    try { _runMutex.ReleaseMutex(); } catch { }
+                    _ownsRunLock = false;
+                }
+                try { if (!string.IsNullOrEmpty(_runLockFile) && File.Exists(_runLockFile)) File.Delete(_runLockFile); } catch { }
+            }
+            catch { }
+        }
+
+        #endregion
+
         #region 入口
 
         [STAThread] // 配置界面要用文件对话框，必须是 STA 线程；对控制台流程无影响
@@ -291,6 +394,13 @@ namespace BetterGIAutoStart
                 return 2;
             }
 
+            // 自动化模式才占单实例锁；自检 / 离线匹配 / 点模板等工具模式不占用
+            bool utilityMode = selfTest || calibrate || !string.IsNullOrEmpty(testWindow)
+                || !string.IsNullOrEmpty(matchArg)
+                || !string.IsNullOrEmpty(ArgValue(args, "--click-template"))
+                || !string.IsNullOrEmpty(ArgValue(args, "--click-client"));
+            if (!utilityMode && !TryAcquireRunLock()) return 0;
+
             InitOcr();
 
             var matchFile = ArgValue(args, "--match-file");
@@ -308,6 +418,7 @@ namespace BetterGIAutoStart
                 var lwTest = StartLauncherAndWait();
                 if (lwTest != null) Log("结果: 启动器窗口成功出现 " + lwTest.Width + "x" + lwTest.Height);
                 else Log("结果: 启动器窗口未出现（进程状态: " + DescribeLauncherProcesses() + "）");
+                ReleaseRunLock();
                 return lwTest != null ? 0 : 2;
             }
 
@@ -390,6 +501,7 @@ namespace BetterGIAutoStart
                 }
                 TryFinalizeRunShots();
                 Log("==================================================");
+                ReleaseRunLock();
             }
             return code;
         }
@@ -764,9 +876,57 @@ namespace BetterGIAutoStart
                 Thread.Sleep(600);
                 Native.SetForegroundWindow(h);
                 Thread.Sleep(300);
-                return Native.GetForegroundWindow() == h;
+                bool ok = Native.GetForegroundWindow() == h;
+                if (!ok) LogForegroundOccupant(h);
+                return ok;
             }
             catch { return false; }
+        }
+
+        private static DateTime _lastFgOccupantLog = DateTime.MinValue;
+
+        /// <summary>
+        /// 抢不到前台时，把「现在前台是谁」写进日志（最多 30 秒一条）。
+        /// 12-02 连续 34 分钟抢不到前台，只留下 249 条「抢不到」，却不知道是谁挡着；
+        /// 记下窗口标题 / 进程 / 类名 / 是否最小化，下次遇到才能定位。
+        /// </summary>
+        private static void LogForegroundOccupant(IntPtr target)
+        {
+            try
+            {
+                if ((DateTime.Now - _lastFgOccupantLog).TotalSeconds < 30) return;
+                _lastFgOccupantLog = DateTime.Now;
+                Log("抢不到前台的现场: 目标 hwnd=0x" + target.ToInt64().ToString("X") + "；当前前台: " + DescribeWindow(Native.GetForegroundWindow()));
+            }
+            catch { }
+        }
+
+        private static string DescribeWindow(IntPtr hwnd)
+        {
+            try
+            {
+                if (hwnd == IntPtr.Zero) return "（前台窗口为空：可能处于锁屏 / UAC 安全桌面 / 正在切换桌面）";
+                var sb = new StringBuilder();
+                var title = new StringBuilder(512);
+                Native.GetWindowText(hwnd, title, title.Capacity);
+                var cls = new StringBuilder(256);
+                Native.GetClassName(hwnd, cls, cls.Capacity);
+                uint pid = 0;
+                Native.GetWindowThreadProcessId(hwnd, out pid);
+                sb.Append("标题=“").Append(title.Length > 0 ? title.ToString() : "(无标题)").Append("”");
+                string procName = "?";
+                try { procName = Process.GetProcessById((int)pid).ProcessName; } catch { }
+                sb.Append(" 进程=").Append(procName).Append(" pid=").Append(pid);
+                sb.Append(" 类名=").Append(cls);
+                sb.Append(" hwnd=0x").Append(hwnd.ToInt64().ToString("X"));
+                try
+                {
+                    sb.Append(" 可见=").Append(Native.IsWindowVisible(hwnd)).Append(" 最小化=").Append(Native.IsIconic(hwnd));
+                }
+                catch { }
+                return sb.ToString();
+            }
+            catch (Exception ex) { return "(读取前台窗口失败: " + ex.Message + ")"; }
         }
 
         private static Shot Capture(IntPtr h, string name)
@@ -1042,21 +1202,37 @@ namespace BetterGIAutoStart
         }
 
         /// <summary>先整图找主按钮；找不到再裁右下角放大找</summary>
+        /// <summary>
+        /// 启动器 OCR 行 = 整图 OCR + 右下角按钮区放大 OCR。
+        /// 主按钮是白字压黄底、暂停后是深色胶囊，整图 OCR 经常读不出来（「开始游戏」读成「开始游」，
+        /// 「下载中」「已暂停」整图根本看不到），所以按钮区固定再放大读一次，两份行合并后供所有判断共用。
+        /// 12-16 的事故就是：裁切读出了「下载中」，而 busy 判断只看整图的行，结果把下载中的按钮当成更新按钮点了。
+        /// 返回的是合并后的行集（坐标都是整张客户区坐标，可以直接拿来点）。
+        /// </summary>
+        private static List<OcrLine> ReadLauncherLines(Shot shot, List<OcrLine> whole, out List<OcrLine> buttonLines)
+        {
+            buttonLines = new List<OcrLine>();
+            if (shot == null) return whole;
+            var crop = OcrRegion(shot, 0.50, 0.60, 0.95, 1.0, 2, "launcher_btn");
+            if (crop.Count == 0) return whole;
+            buttonLines = crop;
+
+            bool wholeHasMain = FindLine(whole, Cfg.KwStart, Cfg.KwDanger, Cfg.KwIgnore) != null
+                             || FindLine(whole, Cfg.KwUpdate, Cfg.KwDanger, Cfg.KwIgnore) != null;
+            var merged = new List<OcrLine>(whole.Count + crop.Count);
+            merged.AddRange(whole);
+            merged.AddRange(crop);
+            bool mergedHasMain = FindLine(merged, Cfg.KwStart, Cfg.KwDanger, Cfg.KwIgnore) != null
+                              || FindLine(merged, Cfg.KwUpdate, Cfg.KwDanger, Cfg.KwIgnore) != null;
+            if (!wholeHasMain && mergedHasMain) Log("整图没认出主按钮，右下角放大后识别成功");
+            return merged;
+        }
+
+        /// <summary>在给定的行集里找主按钮（整图 + 按钮区合并后的行，由 ReadLauncherLines 提供）</summary>
         private static void FindLauncherButtons(List<OcrLine> lines, Shot shot, out OcrLine start, out OcrLine update)
         {
             start = FindLine(lines, Cfg.KwStart, Cfg.KwDanger, Cfg.KwIgnore);
             update = FindLine(lines, Cfg.KwUpdate, Cfg.KwDanger, Cfg.KwIgnore);
-            if (start != null || update != null) return;
-
-            var btnLines = OcrRegion(shot, 0.50, 0.60, 0.95, 1.0, 2, "launcher_btn");
-            if (btnLines.Count == 0) return;
-
-            start = FindLine(btnLines, Cfg.KwStart, Cfg.KwDanger, Cfg.KwIgnore);
-            update = FindLine(btnLines, Cfg.KwUpdate, Cfg.KwDanger, Cfg.KwIgnore);
-            if (start != null || update != null)
-            {
-                Log("整图没认出主按钮，右下角放大后识别成功");
-            }
         }
 
         private static List<OcrLine> OcrShot(Shot shot)
@@ -1803,17 +1979,22 @@ namespace BetterGIAutoStart
                 if (!ClickBest(lw.Handle, state.Line, "auto_btn_update")) throw new Exception("点击更新按钮失败（或演练模式）");
                 Log("---------- 阶段二-1：等待更新完成 ----------");
                 WaitUpdateComplete(Cfg.UpdateTimeout);
+                state.Updated = true;
                 Log("更新完成，启动器已出现“开始游戏”");
-
-                if (Cfg.NewVersionCooldown)
-                {
-                    Log("【新版本冷却期】已开启，不启动 BetterGI，直接兜底关机");
-                    return;
-                }
+            }
+            else if (state.Updated)
+            {
+                Log("更新已在等待阶段完成（暂停后恢复下载），继续启动原神");
             }
             else
             {
                 Log("启动器显示“开始游戏”，无需更新");
+            }
+
+            if (state.Updated && Cfg.NewVersionCooldown)
+            {
+                Log("【新版本冷却期】已开启，不启动 BetterGI，直接兜底关机");
+                return;
             }
 
             Log("---------- 阶段二-2：启动原神 ----------");
@@ -2006,6 +2187,38 @@ namespace BetterGIAutoStart
                 }
                 var lines = OcrShot(shot);
                 if (lines.Count == 0) { Thread.Sleep(2000); continue; }
+                List<OcrLine> btnLinesForResume;
+                lines = ReadLauncherLines(shot, lines, out btnLinesForResume);
+
+                // 暂停状态（「已暂停」/「恢复下载」/「继续下载」…）：那颗按钮就是“点它继续下载”。
+                // 只记日志干等是不行的：12-16 启动器停在「已暂停」、整图又读不到字，于是一直等到超时。
+                var resume = FindLine(lines, Cfg.KwResume, Cfg.KwDanger, null);
+                if (resume != null)
+                {
+                    if (DryRun)
+                    {
+                        Log("[演练] 识别到暂停/恢复按钮“" + resume.Text + "”，演练不点击");
+                        st.Kind = LauncherKind.Start;
+                        st.Line = resume;
+                        st.Note = "演练：更新处于暂停状态";
+                        return st;
+                    }
+                    Log("启动器更新处于暂停状态（识别到“" + resume.Text + "”），点击恢复下载");
+                    if (!ClickLine(w.Handle, resume))
+                    {
+                        Log("点击恢复按钮失败，稍后重试");
+                        Thread.Sleep(Cfg.PollSeconds * 1000);
+                        continue;
+                    }
+                    Log("---------- 阶段二-1：等待更新完成（已点恢复下载） ----------");
+                    WaitUpdateComplete(Cfg.UpdateTimeout);
+                    Log("更新完成，启动器已出现“开始游戏”");
+                    st.Kind = LauncherKind.Start;
+                    st.Line = null;
+                    st.Updated = true;
+                    st.Note = "更新在暂停恢复后完成";
+                    return st;
+                }
 
                 var pause = FindLine(lines, Cfg.KwPause, null, null);
                 if (pause != null)
@@ -2246,6 +2459,10 @@ namespace BetterGIAutoStart
             var deadline = startTime.AddSeconds(timeoutSeconds);
             int stable = 0;
             var lastLog = startTime.AddSeconds(-60);
+            var lastResumeClick = DateTime.MinValue;
+            int resumeClicks = 0;
+            const int resumeClickCap = 40;
+            const int resumeCooldownSec = 15;
 
             while (DateTime.Now < deadline)
             {
@@ -2254,6 +2471,35 @@ namespace BetterGIAutoStart
                 var shot = CaptureForOcr(w.Handle, "launcher");
                 if (shot == null) { Thread.Sleep(3000); continue; }
                 var lines = OcrShot(shot);
+                if (lines.Count == 0) { Thread.Sleep(Cfg.PollSeconds * 1000); continue; }
+                List<OcrLine> btnLines;
+                lines = ReadLauncherLines(shot, lines, out btnLines);
+
+                // 暂停 → 点「已暂停 / 恢复下载 / 继续下载」把下载续上。
+                // 12-16 就是更新停在「已暂停」：整图 OCR 读不到这三个字，这里只认整图，于是一直干等到 3600 秒超时。
+                var resume = FindLine(lines, Cfg.KwResume, Cfg.KwDanger, null);
+                if (resume != null)
+                {
+                    stable = 0;
+                    if (resumeClicks < resumeClickCap && (DateTime.Now - lastResumeClick).TotalSeconds >= resumeCooldownSec)
+                    {
+                        resumeClicks++;
+                        lastResumeClick = DateTime.Now;
+                        Log("更新被暂停（识别到“" + resume.Text + "”），点击恢复下载……（第 " + resumeClicks + " 次）");
+                        ClickLine(w.Handle, resume);
+                        Thread.Sleep(4000);
+                    }
+                    else
+                    {
+                        if ((DateTime.Now - lastLog).TotalSeconds >= 60)
+                        {
+                            Log("更新暂停中（“" + resume.Text + "”），已点恢复 " + resumeClicks + " 次，继续等待…… 已 " + (int)(DateTime.Now - startTime).TotalSeconds + "s");
+                            lastLog = DateTime.Now;
+                        }
+                        Thread.Sleep(Cfg.PollSeconds * 1000);
+                    }
+                    continue;
+                }
 
                 var pause = FindLine(lines, Cfg.KwPause, null, null);
                 var busy = FindLine(lines, Cfg.KwBusy, null, null);
@@ -2264,7 +2510,10 @@ namespace BetterGIAutoStart
 
                 if ((DateTime.Now - lastLog).TotalSeconds >= 60)
                 {
-                    Log("更新等待中…… 已 " + (int)(DateTime.Now - startTime).TotalSeconds + "s" + (pause != null ? "，" + pause.Text : ""));
+                    Log("更新等待中…… 已 " + (int)(DateTime.Now - startTime).TotalSeconds + "s"
+                        + (pause != null ? "，" + pause.Text : "")
+                        + (busy != null ? "（" + busy.Text + "）" : "")
+                        + (resumeClicks > 0 ? "，已点恢复 " + resumeClicks + " 次" : ""));
                     lastLog = DateTime.Now;
                 }
 
